@@ -381,6 +381,32 @@ class CoveTests(unittest.TestCase):
         result = self.launch("/bin/busybox", "id", "-G", root_id=True)
         self.expect(result, "0\n")
 
+    def test_root_id_grants_guest_root_dac_without_leaving_host_mode_residue(self):
+        sealed = fixture_path(self.root, "/sealed")
+        sealed.write_text("cove-sealed-data\n")
+        sealed.chmod(0o000)
+        locked = fixture_path(self.root, "/locked")
+        locked.mkdir()
+        locked_file = fixture_path(self.root, "/locked/open")
+        locked_file.write_text("cove-locked-data\n")
+        locked_file.chmod(0o644)
+        locked.chmod(0o000)
+        plain = fixture_path(self.root, "/plain")
+        plain.write_text("cove-plain-data\n")
+        plain.chmod(0o644)
+        checker = self.build_probe("root_id_dac_check", ("tests/root_id_dac_check.c", "src/start.S",
+                                                         "src/runtime.c", "src/path.c", "src/dispatch.c"))
+        result = self.command([checker, self.root])
+        self.expect(result)
+        # The probe reports environment-limited sub-assertions; a captured stderr would hide them.
+        for line in result.stderr.splitlines():
+            if line.startswith(("environment limitation:", "unverified assertion:")):
+                print(line, file=sys.stderr)
+        self.assertEqual(sealed.stat().st_mode & 0o7777, 0, "sealed mode after guest root access")
+        self.assertEqual(locked.stat().st_mode & 0o7777, 0, "locked directory mode after guest root access")
+        self.assertEqual(locked_file.stat().st_mode & 0o7777, 0o644, "locked child mode")
+        self.assertEqual(plain.stat().st_mode & 0o7777, 0o600, "guest chmod mode after the probe exits")
+
     def test_root_id_state_survives_guest_chroot_and_exec_without_host_chroot(self):
         self.require_guest_backend()
         checker = self.build_probe("root_id_exec_check", ("tests/root_id_exec_check.c", "tests/probe_start.S",

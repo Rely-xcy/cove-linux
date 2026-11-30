@@ -48,7 +48,7 @@ case "$1" in
             printf 'fixture only\\n' > "$root/usr/bin/jq"
             chmod {quote(jq_mode or '644')} "$root/usr/bin/jq"
         fi
-        printf 'pre-commit\\npost-commit\\n' > "$root/var/lib/cove-apk-commit-hook.log"
+        printf 'pre-commit\\ndac-override=PASS\\npost-commit\\n' > "$root/var/lib/cove-apk-commit-hook.log"
         printf 'fixture apk log\\n'
         exit {apk_status} ;;
     /usr/bin/jq)
@@ -111,14 +111,14 @@ esac
         self.assertEqual((f.temp / "dns at check").read_text(), "nameserver 192.0.2.53\nnameserver 2001:db8::53\n")
         self.assertEqual((f.temp / "repositories at add").read_text(), repositories)
         self.assertEqual((f.temp / "trust keys at add").read_bytes(), trust_keys)
-        self.assertEqual((f.root / "var/lib/cove-apk-commit-hook.log").read_text(), "pre-commit\npost-commit\n")
+        self.assertEqual((f.root / "var/lib/cove-apk-commit-hook.log").read_text(), "pre-commit\ndac-override=PASS\npost-commit\n")
         lines = result.stdout.splitlines()
         self.assertEqual(lines.count("ALPINE APK PASS"), 1)
         self.assertLess(next(i for i, s in enumerate(lines) if "Checking guest root identity" in s), lines.index(IDENTITY))
         install = next(i for i, s in enumerate(lines) if "Installing jq" in s)
         self.assertLess(lines.index(IDENTITY), install)
         self.assertLess(install, lines.index("fixture apk log"))
-        self.assertIn("apk commit hook stages: pre-commit post-commit", lines)
+        self.assertIn("apk commit hook stages and DAC override check: pre-commit dac-override=PASS post-commit", lines)
         self.assertIn("apk installed status: jq", lines)
         self.assertEqual(lines[-2:], ["installed Alpine jq output: cove:6", "ALPINE APK PASS"])
 

@@ -541,6 +541,70 @@ static long node_of(int fd, struct c_node *node)
     return r;
 }
 
+/* Guest CAP_DAC_OVERRIDE: raise owner bits on a pinned inode for the
+   duration of one syscall and put the original mode back before the guest
+   resumes.  Only inodes this process already owns can be raised -- when the
+   chmod fails (foreign owner, read-only mount, SELinux denial) the caller
+   keeps the original EACCES instead of pretending the access succeeded. */
+struct c_elevation { int fd; unsigned mode; };
+
+static struct c_elevation c_elevated[C_MAX_ELEV];
+static int c_elevated_count;
+
+static long elevate_chmod(int fd, unsigned mode)
+{
+    char proc[40];
+    c_proc_fd(fd, proc);
+    return c_sys4(C_NR_fchmodat, C_AT_FDCWD, (long)proc, (long)mode, 0);
+}
+
+int c_elev_mark(void)
+{
+    return c_elevated_count;
+}
+
+long c_elev(int fd, unsigned need)
+{
+    if (!need || fd < 0) return 0;
+    if (!c_config.root_id || !c_config.anchored || c_config.guest_euid || c_config.guest_fsuid)
+        return -C_EACCES;
+    struct stat st;
+    if (c_sys2(C_NR_fstat, fd, (long)&st) < 0) return -C_EACCES;
+    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return -C_EACCES;
+    for (int i = 0; i < c_elevated_count; ++i) {
+        struct stat held;
+        if (c_sys2(C_NR_fstat, c_elevated[i].fd, (long)&held) < 0) continue;
+        if (held.st_dev != st.st_dev || held.st_ino != st.st_ino) continue;
+        unsigned have = held.st_mode & 07777;
+        if ((have & need) == need) return 0;
+        return elevate_chmod(c_elevated[i].fd, have | need) < 0 ? -C_EACCES : 0;
+    }
+    if (c_elevated_count >= (int)(sizeof(c_elevated) / sizeof(c_elevated[0]))) return -C_EACCES;
+    long held = pin(fd);
+    if (held < 0) return -C_EACCES;
+    if (elevate_chmod((int)held, (st.st_mode & 07777) | need) < 0) {
+        c_sys1(C_NR_close, held);
+        return -C_EACCES;
+    }
+    c_elevated[c_elevated_count].fd = (int)held;
+    c_elevated[c_elevated_count].mode = st.st_mode & 07777;
+    ++c_elevated_count;
+    return 0;
+}
+
+long c_elev_restore(int mark)
+{
+    long failure = 0;
+    if (mark < 0 || mark > c_elevated_count) mark = 0;
+    while (c_elevated_count > mark) {
+        struct c_elevation *entry = &c_elevated[--c_elevated_count];
+        if (elevate_chmod(entry->fd, entry->mode) < 0 &&
+            elevate_chmod(entry->fd, entry->mode) < 0 && !failure) failure = -C_EIO;
+        c_sys1(C_NR_close, entry->fd);
+    }
+    return failure;
+}
+
 long c_pin_anchor(int fd, int cloexec)
 {
     const struct c_node *expected = 0;
@@ -805,6 +869,9 @@ static long walk(char *pending, int follow, struct c_location *loc)
         int m = mount_at(loc->guest);
         long child = m >= 0 ? c_pin_anchor(m, 1) : c_sys4(C_NR_openat, stack[depth], (long)loc->name,
                                                C_O_PATH | C_O_NOFOLLOW | C_O_CLOEXEC, 0);
+        if (child == -C_EACCES && m < 0 && c_elev(stack[depth], C_ELEV_SEARCH) == 0)
+            child = c_sys4(C_NR_openat, stack[depth], (long)loc->name,
+                           C_O_PATH | C_O_NOFOLLOW | C_O_CLOEXEC, 0);
         if (child < 0) {
             if (child != -C_ENOENT || !last) { r = child; break; }
             loc->parent = stack[depth--]; loc->trailing = slash; r = 0; break;

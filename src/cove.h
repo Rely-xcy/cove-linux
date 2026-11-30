@@ -16,6 +16,10 @@ typedef unsigned char u8;
 #define C_MAX_BINDS 8
 #define C_MAX_ARGS 2048
 #define C_MAX_GROUPS 65536
+#define C_MAX_ELEV 64
+#define C_ELEV_SEARCH 0100
+#define C_ELEV_WRITE 0200
+#define C_ELEV_READ 0400
 #define C_F_DUPFD 0
 #define C_F_GETFD 1
 #define C_F_SETFD 2
@@ -254,6 +258,9 @@ int c_memfd(int fd);
 long c_proc_number(const char *path);
 long c_location_path(const struct c_location *loc, char *host);
 long c_read_location(const struct c_location *loc, char *value);
+int c_elev_mark(void);
+long c_elev(int fd, unsigned need);
+long c_elev_restore(int mark);
 
 struct c_image {
     u64 entry;

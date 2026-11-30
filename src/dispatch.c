@@ -296,6 +296,33 @@ static long stat_at(long nr, int fd, u64 *a)
     return r;
 }
 
+static unsigned open_need(long flags)
+{
+    if (flags & C_O_PATH) return 0;
+    unsigned need;
+    switch (flags & 3) {
+    case C_O_WRONLY: need = C_ELEV_WRITE; break;
+    case C_O_RDWR: need = C_ELEV_READ | C_ELEV_WRITE; break;
+    default: need = C_ELEV_READ; break;
+    }
+    if (flags & C_O_TRUNC) need |= C_ELEV_WRITE;
+    return need;
+}
+
+static unsigned access_need(long mode)
+{
+    switch (mode & 7) {
+    case 1: return C_ELEV_SEARCH;
+    case 2: return C_ELEV_WRITE;
+    case 3: return C_ELEV_SEARCH | C_ELEV_WRITE;
+    case 4: return C_ELEV_READ;
+    case 5: return C_ELEV_READ | C_ELEV_SEARCH;
+    case 6: return C_ELEV_READ | C_ELEV_WRITE;
+    case 7: return C_ELEV_READ | C_ELEV_WRITE | C_ELEV_SEARCH;
+    default: return 0;
+    }
+}
+
 static long anchored_one(long nr, u64 *a, int index, int follow)
 {
     int d = index && nr != C_NR_inotify_add_watch ? (int)a[0] : C_AT_FDCWD;
@@ -335,7 +362,10 @@ static long anchored_one(long nr, u64 *a, int index, int follow)
         } else if (S_ISLNK(loc.mode)) {
             if ((flags & C_O_DIRECTORY) || !(flags & C_O_PATH)) r = flags & C_O_DIRECTORY ? -C_ENOTDIR : -C_ELOOP;
             else r = c_sys3(C_NR_fcntl, loc.fd, flags & C_O_CLOEXEC ? C_F_DUPFD_CLOEXEC : C_F_DUPFD, 0);
-        } else r = c_sys4(nr, C_AT_FDCWD, (long)host, flags & ~C_O_NOFOLLOW, a[3]);
+        } else {
+            c_elev(loc.fd, open_need(flags));
+            r = c_sys4(nr, C_AT_FDCWD, (long)host, flags & ~C_O_NOFOLLOW, a[3]);
+        }
         break;
     }
     case C_NR_mkdirat: case C_NR_mknodat: case C_NR_unlinkat:
@@ -352,12 +382,29 @@ static long anchored_one(long nr, u64 *a, int index, int follow)
             if (S_ISLNK(loc.mode)) r = c_sys4(nr, loc.parent, (long)loc.name, a[2], a[3]);
             else r = c_sys4(nr, C_AT_FDCWD, (long)host, a[2], a[3] & ~C_AT_SYMLINK_NOFOLLOW);
             break;
-        case C_NR_faccessat2: case C_NR_fchmodat2:
+        case C_NR_faccessat2:
             if (S_ISLNK(loc.mode)) r = c_sys4(nr, loc.parent, (long)loc.name, a[2], a[3]);
-            else r = c_sys4(nr, C_AT_FDCWD, (long)host, a[2], a[3] & ~C_AT_SYMLINK_NOFOLLOW);
+            else {
+                c_elev(loc.fd, access_need((long)a[2]));
+                r = c_sys4(nr, C_AT_FDCWD, (long)host, a[2], a[3] & ~C_AT_SYMLINK_NOFOLLOW);
+            }
             break;
-        case C_NR_faccessat: case C_NR_fchmodat: r = c_sys3(nr, C_AT_FDCWD, (long)host, a[2]); break;
-        case C_NR_truncate: r = c_sys2(nr, (long)host, a[1]); break;
+        case C_NR_fchmodat2:
+            r = S_ISLNK(loc.mode) ? c_sys4(nr, loc.parent, (long)loc.name, a[2], a[3])
+                                  : c_sys4(nr, C_AT_FDCWD, (long)host, a[2],
+                                           a[3] & ~C_AT_SYMLINK_NOFOLLOW);
+            break;
+        case C_NR_faccessat: case C_NR_fchmodat:
+            if (nr == C_NR_fchmodat) r = c_sys3(nr, C_AT_FDCWD, (long)host, a[2]);
+            else {
+                c_elev(loc.fd, access_need((long)a[2]));
+                r = c_sys3(nr, C_AT_FDCWD, (long)host, a[2]);
+            }
+            break;
+        case C_NR_truncate:
+            c_elev(loc.fd, C_ELEV_WRITE);
+            r = c_sys2(nr, (long)host, a[1]);
+            break;
         case C_NR_statfs: r = c_sys2(C_NR_fstatfs, loc.fd, a[1]); break;
         case C_NR_inotify_add_watch:
             r = S_ISLNK(loc.mode) ? -C_ENOTSUP : c_sys3(nr, a[0], (long)host, a[2] & ~0x02000000UL); break;
@@ -489,7 +536,7 @@ static long protected_close_range(u64 *a)
     }
 }
 
-long c_dispatch(long nr, u64 *a, struct c_ucontext *uc)
+static long dispatch_syscall(long nr, u64 *a, struct c_ucontext *uc)
 {
     switch (nr) {
     case C_NR_setuid: case C_NR_setgid:
@@ -568,4 +615,15 @@ long c_dispatch(long nr, u64 *a, struct c_ucontext *uc)
     case C_NR_execveat: return guest_execat(a);
     default: return -C_ENOSYS;
     }
+}
+
+long c_dispatch(long nr, u64 *a, struct c_ucontext *uc)
+{
+    int elevated = c_elev_mark();
+    long r = dispatch_syscall(nr, a, uc);
+    if (c_elev_restore(elevated) < 0) {
+        if (r >= 0 && (nr == C_NR_openat || nr == C_NR_openat2)) c_sys1(C_NR_close, r);
+        return -C_EIO;
+    }
+    return r;
 }
