@@ -88,6 +88,14 @@ def smoke_kit(cc, binary, env):
     ))
 
 
+def check_text_fixture(path, data):
+    """Reject a fixture written as a literal backslash-n: a kit payload that
+    looks right in a diff still makes every guest `read` hit EOF without a
+    trailing newline, which is invisible until it fails on a device."""
+    if b"\\n" in data or not data.endswith(b"\n"):
+        raise ValueError(f"{path}: expected a payload ending with one real newline, got {data!r}")
+
+
 def shell_kit(cc, binary, env):
     from shell_inputs import shell_files
     work = binary.parent
@@ -107,6 +115,9 @@ def shell_kit(cc, binary, env):
         ("/rootfs/data/message", b"cove-shell-data\n", 0o644),
         ("/rootfs/dev/null", b"", 0o644),
     ))
+    for path, data, _mode in files:
+        if path == "/rootfs/data/message":
+            check_text_fixture(path, data)
     return write_kit(work, "shell", ("", "/rootfs", "/rootfs/bin", "/rootfs/data", "/rootfs/dev",
                                     "/rootfs/lib", "/rootfs/proc", "/rootfs/sys", "/rootfs/system",
                                     "/rootfs/tmp", "/rootfs/work", "/sources"), files,
