@@ -84,10 +84,13 @@ This checks a normal dynamic Alpine userland program, signed HTTPS package
 installation, guest root identity, and apk commit-hook execution on this
 device. It is not a full distribution, init, service manager, kernel,
 container, or complete package-script compatibility test. In particular,
-`--root-id` is a user-space guest identity emulator, not Android root: the
-current implementation does not bypass every host filesystem DAC check. A
-file mode such as 000 may still be unreadable even to guest UID 0, so this
-smoke test does not establish full PRoot `-0` / CAP_DAC_OVERRIDE equivalence.
+`--root-id` is a user-space guest identity emulator, not Android root. It
+emulates CAP_DAC_OVERRIDE for inodes this app already owns: guest UID 0 can
+read a mode 000 file or search a mode 000 directory, and the original host
+mode is restored before the guest resumes, so nothing is left widened. Paths
+the app cannot chmod (foreign owners, read-only mounts, SELinux denials) keep
+failing closed, and this smoke test still does not establish full PRoot `-0`
+equivalence or any kind of security sandbox.
 The minirootfs archive SHA-256 is:
 {ROOTFS_SHA256}  {ROOTFS_URL}
 """

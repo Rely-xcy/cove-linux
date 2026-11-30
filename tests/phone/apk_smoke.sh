@@ -75,8 +75,9 @@ case ${1-} in
         probe=/var/lib/.cove-dac-probe
         printf 'guest root can read mode-000\n' > "$probe"
         chmod 000 "$probe"
-        contents=$(cat "$probe") || { echo 'apk-smoke: guest root could not read a mode-000 file' >&2; exit 1; }
-        [ "$contents" = 'guest root can read mode-000' ] || exit 1
+        contents=
+        IFS= read -r contents < "$probe" || { echo 'apk-smoke: guest root could not open a mode-000 file' >&2; exit 1; }
+        [ "$contents" = 'guest root can read mode-000' ] || { echo 'apk-smoke: guest root read the wrong mode-000 contents' >&2; exit 1; }
         chmod 600 "$probe"
         rm "$probe"
         printf 'dac-override=PASS\n' >> /var/lib/cove-apk-commit-hook.log
