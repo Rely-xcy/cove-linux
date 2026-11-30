@@ -104,7 +104,7 @@ def shell_kit(cc, binary, env):
         ("/run.sh", (phone / "run.sh").read_bytes(), 0o644),
         ("/bench.sh", (phone / "bench.sh").read_bytes(), 0o644),
         ("/rootfs/data/shell_case.sh", (phone / "shell_case.sh").read_bytes(), 0o644),
-        ("/rootfs/data/message", b"cove-shell-data\\n", 0o644),
+        ("/rootfs/data/message", b"cove-shell-data\n", 0o644),
         ("/rootfs/dev/null", b"", 0o644),
     ))
     return write_kit(work, "shell", ("", "/rootfs", "/rootfs/bin", "/rootfs/data", "/rootfs/dev",
