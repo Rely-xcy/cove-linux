@@ -185,6 +185,11 @@ def main(argv=None):
             run([sys.executable, "-I", "-B", "-S", str(PROJECT / "tests" / "phone" / "test_bench_cli.py")], env, timeout=60)
             run([sys.executable, "-I", "-B", "-S", str(PROJECT / "tests" / "phone" / "test_apk_smoke_cli.py")], env, timeout=60)
             run([sys.executable, "-I", "-B", "-S", str(PROJECT / "tests" / "phone" / "test_root_id_cli.py")], env, timeout=60)
+            run(["sh", str(PROJECT / "tools" / "cove-invocation.sh"), "--self-test"], env, timeout=60)
+            run(["sh", str(PROJECT / "tools" / "cove-proot-args.sh"), "--self-test"], env, timeout=60)
+            run(["sh", str(PROJECT / "tools" / "cove-env.sh"), "--self-test"], env, timeout=60)
+            run(["sh", str(PROJECT / "tools" / "package_for_app.sh"), "--self-test"], env, timeout=60)
+            run(["sh", str(PROJECT / "tools" / "cove-gate.sh"), "--self-test"], env, timeout=60)
     except subprocess.CalledProcessError as error:
         print("build: command failed with exit status " + str(error.returncode), file=sys.stderr)
         return error.returncode if error.returncode > 0 else 1

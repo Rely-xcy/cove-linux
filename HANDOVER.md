@@ -88,6 +88,14 @@ cove-linux --help
 
 参数拼装有一份**可执行参考实现**：`tools/cove-invocation.sh`（POSIX sh，自带 12 条表驱动自测，`sh tools/cove-invocation.sh --self-test`）。App 侧用 Kotlin 重写时，照它逐条对齐即可。
 
+如果不想改 App 的参数拼装代码，直接用 **PRoot 兼容前端** `tools/cove-proot-args.sh`：它吃 PRoot 那套 `-r/-b/-w/-0`，吐出等价的 Cove argv。App 只要把启动的可执行文件从 `libproot.so` 换成 `libcove.so`（配 `COVE_BIN`），参数构造一行不用动。
+
+```sh
+sh tools/cove-proot-args.sh -r /data/.../rootfs -0 -b /dev/null -w /work -- /bin/sh -c 'echo hi'
+```
+
+支持 `-r/--rootfs`、`-b/--bind`、`-w/--cwd`、`-0`；`--link2symlink`、`--kill-on-exit`、`-v`、`-q` 作为无操作接受；**其它未知参数直接报错退出 2，不会静默丢弃**。自测：`sh tools/cove-proot-args.sh --self-test`（15 条）。
+
 ---
 
 ## 5. 接入步骤（尚未执行）
@@ -96,12 +104,23 @@ cove-linux --help
 
 在 App 进程里 exec Cove 跑 `--check`，必须看到 stderr 出现 `round-trip OK` 且退出码 `0`。
 
+用门禁脚本把结论变成机器可读的一行，避免"看起来跑通了"：
+
+```sh
+sh tools/cove-gate.sh /data/app/.../lib/arm64-v8a/libcove.so
+# COVE_GATE=PASS                     -> exit 0，可以继续
+# COVE_GATE=FAIL rc=125 reason=...   -> exit 1，停止接入
+```
+
+它同时校验退出码和那行文本：**静默返回 0 也会被判 FAIL**（防假阳性）。
+
 **这是整条路线的前提**：Cove 依赖 `prctl(PR_SET_NO_NEW_PRIVS)` + seccomp + `SIGSYS` 递送。Termux 里成立，**但 App 的 `untrusted_app` SELinux 域是否允许，未验证**。若此步失败，Cove 方案不成立（退回 ptrace 就失去性能优势），此时应停止而不是继续包装。
 
 ### 步骤 1：打包
 
 - 放 `lib/arm64-v8a/libcove.so`（借 `nativeLibraryDir` 天然拿到可执行位），或 assets 复制到 `filesDir` 后 `chmod 0500`。
 - 不建议放 `/data/local/tmp`：多设备上不可执行。
+- 本仓库直接出这个布局：`sh tools/package_for_app.sh` → `out/android-app/lib/arm64-v8a/libcove.so`（会校验它确实是 AArch64 ELF 并补上执行位）。
 
 ### 步骤 2：启动
 
@@ -112,15 +131,32 @@ cove-linux --help
 - 退出码即 guest 退出码，`125` 单独判为引擎错误。
 - 需要中断时对**子进程**发信号；Cove 不做 `kill-on-exit` 守护。
 
+最小启动配方（Kotlin 侧照抄即可）：
+
+```kotlin
+val argv = listOf(binary, "--root-id", "--root", rootfs,
+                  "--bind", "/dev/null:/dev/null",
+                  "--cwd", "/work", "--", "/bin/sh", "-c", script)
+val process = ProcessBuilder(argv)
+    .redirectErrorStream(false)
+    .start()
+// stdout = guest 输出；stderr = 引擎诊断；waitFor() = guest 退出码
+```
+
+`binary` 取 `context.applicationInfo.nativeLibraryDir + "/libcove.so"`。
+
 ### 步骤 3：环境
 
 - **DNS**：guest 的 `/etc/resolv.conf` 需要由宿主写入（Android 的 `net.dns*` 属性，或 Termux 式 `$PREFIX/etc/resolv.conf`）。不写则 `apk`/`curl` 解析失败。
+  本仓库有现成工具：`sh tools/cove-env.sh --rootfs ROOTFS --dns "1.1.1.1 2606:4700:4700::1111"`，它会校验每个地址、拒绝替换软链形式的 `resolv.conf`，并输出 `COVE_BIND=/dev/null:/dev/null`。
 - **`/dev/null`**：`--bind /dev/null:/dev/null`，否则重定向到 `/dev/null` 的脚本会失败。
 - 需要 `/proc`、`/sys` 时按需 `--bind`，但注意把宿主系统目录绑进来会削弱隔离感——Cove 本身**不是沙箱**。
 
 ### 步骤 4：模式开关
 
 新增一个执行模式（PRoot 与 Cove 并存），先灰度、可一键回退。不要直接替换现有 PRoot 路径。
+
+改动量可以压到很小：App 保留现有 PRoot 参数构造，只把"启动哪个可执行文件"做成配置项，参数交给 `tools/cove-proot-args.sh` 的等价逻辑翻译（或直接嵌这段翻译）。PRoot 与 Cove 的差异只在这层适配，业务代码不用感知。
 
 ---
 
@@ -182,6 +218,10 @@ python3 -B build.py --alpine-kit  # 重打验收包
 python3 -B build.py --shell-kit   # 重打 shell kit
 sh tools/make_bench_kit.sh        # 在 shell kit 上叠加 PRoot 库，生成对比包
 sh tools/cove-invocation.sh --self-test   # 校验 argv 拼装契约
+sh tools/cove-proot-args.sh --self-test   # 校验 PRoot → Cove 参数翻译
+sh tools/cove-env.sh --self-test          # 校验 resolv.conf 写入与地址校验
+sh tools/package_for_app.sh --self-test   # 校验 APK 内 libcove.so 布局
+sh tools/cove-gate.sh <libcove.so>        # App 环境下的 seccomp/SIGSYS 门禁
 sh tools/dac_matrix.sh src feature        # 来宾 root DAC 正向探针
 ```
 
