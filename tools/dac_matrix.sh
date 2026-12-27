@@ -24,7 +24,7 @@ $CC $FLAGS -I "$PROJ/$SRC" -c "$PROJ/$SRC/runtime.c" -o "$OUT/runtime.o"
 $CC $FLAGS -I "$PROJ/$SRC" -c "$PROJ/$SRC/path.c" -o "$OUT/path.o"
 $CC $FLAGS -I "$PROJ/$SRC" -c "$PROJ/$SRC/dispatch.c" -o "$OUT/dispatch.o"
 $CC "$OUT/main.o" "$OUT/start.o" "$OUT/runtime.o" "$OUT/path.o" "$OUT/dispatch.o" \
-    -nostdlib -static -no-pie -Wl,-e,_start -Wl,-z,noexecstack -o "$OUT/probe"
+    -nostdlib -static -no-pie -Wl,--wrap=c_syscall -Wl,-e,_start -Wl,-z,noexecstack -o "$OUT/probe"
 mkdir -p "$ROOT"
 printf 'cove-sealed-data\n' > "$ROOT/sealed"
 chmod 000 "$ROOT/sealed"
@@ -39,3 +39,4 @@ set +e
 RC=$?
 set -e
 echo "label=$LABEL rc=$RC"
+exit "$RC"

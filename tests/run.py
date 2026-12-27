@@ -3,6 +3,7 @@ import argparse
 import os
 from pathlib import Path, PurePosixPath
 import re
+import select
 import shutil
 import subprocess
 import sys
@@ -196,9 +197,32 @@ class CoveTests(unittest.TestCase):
         self.expect(result, status=125)
         self.assertIn("invalid launcher resume state", result.stderr)
 
+    def test_supervision(self):
+        probe = self.build_probe("supervise", ("tests/supervise_check.c", "src/start.S",
+                                               "src/runtime.c", "src/supervise.c"))
+        self.expect(self.command([probe, "echo hello; exit 23"]), "hello\n", 23)
+        for cancel in (False, True):
+            with self.subTest(cancel=cancel):
+                script = "trap '' TERM; sleep 10 & echo $!; " + ("wait" if cancel else "exit 17")
+                with subprocess.Popen([probe, script], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                      text=True, cwd=self.case, env=self.environment) as p:
+                    try:
+                        self.assertTrue(select.select([p.stdout], [], [], 4)[0], "no child announcement")
+                        line = p.stdout.readline().strip()
+                        if not line.isdigit(): self.fail("child failed: " + p.stderr.read())
+                        if cancel: p.terminate()
+                        self.assertEqual(p.wait(timeout=4), 143 if cancel else 17)
+                        with self.assertRaises(ProcessLookupError):
+                            os.kill(int(line), 0)
+                    finally:
+                        if p.poll() is None: p.kill()
+        failure = self.command([self.binary, "--supervise", "-r", self.root, "--", "/missing"])
+        self.assertEqual(failure.returncode, 125)
+        self.assertIn("cannot execute command", failure.stderr)
+
     def test_startup_uses_one_elf_preparation_per_file(self):
         binary = self.build_probe("launch-io", ("tests/launch_io.c", "src/start.S", "src/runtime.c", "src/main.c",
-                                               "src/elf.c", "src/path.c", "src/dispatch.c", "src/trap.c"),
+                                               "src/elf.c", "src/path.c", "src/dispatch.c", "src/trap.c", "src/supervise.c"),
                                   ("-Wl,-Ttext-segment=0x6000000000,--wrap=c_syscall,--wrap=c_require_backend,--wrap=c_enter",))
         for command in ("/bin/busybox", "busybox"):
             with self.subTest(command=command):
@@ -395,13 +419,10 @@ class CoveTests(unittest.TestCase):
         plain.write_text("cove-plain-data\n")
         plain.chmod(0o644)
         checker = self.build_probe("root_id_dac_check", ("tests/root_id_dac_check.c", "src/start.S",
-                                                         "src/runtime.c", "src/path.c", "src/dispatch.c"))
+                                                         "src/runtime.c", "src/path.c", "src/dispatch.c"),
+                                   ("-Wl,--wrap=c_syscall",))
         result = self.command([checker, self.root])
-        self.expect(result)
-        # The probe reports environment-limited sub-assertions; a captured stderr would hide them.
-        for line in result.stderr.splitlines():
-            if line.startswith(("environment limitation:", "unverified assertion:")):
-                print(line, file=sys.stderr)
+        self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(sealed.stat().st_mode & 0o7777, 0, "sealed mode after guest root access")
         self.assertEqual(locked.stat().st_mode & 0o7777, 0, "locked directory mode after guest root access")
         self.assertEqual(locked_file.stat().st_mode & 0o7777, 0o644, "locked child mode")

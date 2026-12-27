@@ -16,7 +16,8 @@ typedef unsigned char u8;
 #define C_MAX_BINDS 8
 #define C_MAX_ARGS 2048
 #define C_MAX_GROUPS 65536
-#define C_MAX_ELEV 64
+#define C_NR_flock 32
+#define C_LOCK_EX_NB 6
 #define C_ELEV_SEARCH 0100
 #define C_ELEV_WRITE 0200
 #define C_ELEV_READ 0400
@@ -160,6 +161,10 @@ typedef unsigned char u8;
 #define C_NR_mprotect 226
 #define C_NR_madvise 233
 #define C_NR_wait4 260
+#define C_NR_waitid 95
+#define C_NR_kill 129
+#define C_NR_rt_sigtimedwait 137
+#define C_NR_setpgid 154
 #define C_NR_name_to_handle_at 264
 #define C_NR_open_by_handle_at 265
 #define C_NR_setns 268
@@ -258,9 +263,14 @@ int c_memfd(int fd);
 long c_proc_number(const char *path);
 long c_location_path(const struct c_location *loc, char *host);
 long c_read_location(const struct c_location *loc, char *value);
-int c_elev_mark(void);
-long c_elev(int fd, unsigned need);
-long c_elev_restore(int mark);
+struct c_mode_guard {
+    int fd, lock;
+    unsigned saved, temporary;
+    struct c_node node;
+    u64 signals;
+};
+int c_mode_begin(struct c_mode_guard *guard, int fd, const char *guest, unsigned need);
+long c_mode_end(struct c_mode_guard *guard);
 
 struct c_image {
     u64 entry;
@@ -306,6 +316,7 @@ struct c_sigaction {
 _Static_assert(__builtin_offsetof(struct c_ucontext, machine) == 176, "AArch64 ucontext ABI");
 _Static_assert(__builtin_offsetof(struct c_sigcontext, pc) == 264, "AArch64 sigcontext ABI");
 
+void c_supervise(void);
 void c_require_backend(int inherited);
 long c_brk_init(void);
 long c_dispatch(long nr, u64 *args, struct c_ucontext *uc);

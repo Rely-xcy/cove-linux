@@ -11,6 +11,22 @@
 #define PLAIN_DATA "cove-plain-data\n"
 #define UNPRIVILEGED_ID 65534
 
+static int chmod_calls, fail_retry, fail_restore, calls;
+long __real_c_syscall(long, long, long, long, long, long, long);
+long __wrap_c_syscall(long nr, long a, long b, long c, long d, long e, long f)
+{
+    ++calls;
+    if (nr == C_NR_fchmodat) {
+        ++chmod_calls;
+        if (c == 0 && fail_restore) { --fail_restore; return -C_EINTR; }
+    }
+    if (nr == C_NR_openat && fail_retry && !(c & C_O_PATH) && chmod_calls) {
+        fail_retry = 0;
+        return -C_EIO;
+    }
+    return __real_c_syscall(nr, a, b, c, d, e, f);
+}
+
 long c_exec(const char *path, char *const argv[], char *const envp[])
 {
     (void)path; (void)argv; (void)envp;
@@ -141,10 +157,48 @@ void c_start(u64 *stack)
     if (c_init_root(root) < 0) c_fail("initialize the guest root anchor", 0);
     require(c_dispatch(C_NR_getuid, args, 0) == 0, "guest getuid must report root");
 
+    chmod_calls = calls = 0;
+    for (int i = 0; i < 64; ++i)
+        require_content(PLAIN_GUEST, PLAIN_DATA, "guest root reads an ordinary file");
+    int total = calls;
+    c_print("read64 calls="); c_number(total);
+    c_print(" fchmodat="); c_number(chmod_calls); c_print("\n");
+    require(!chmod_calls, "reading an ordinary file must not chmod it");
+    long competing = c_sys4(C_NR_openat, c_config.root_fd, (long)".", C_O_DIRECTORY | C_O_CLOEXEC, 0);
+    require(competing >= 0 && c_sys2(C_NR_flock, competing, C_LOCK_EX_NB) == 0, "hold guard concurrently");
+    require(guest_open(SEALED_GUEST, C_O_RDONLY) == -C_EACCES, "busy DAC guard must fail closed");
+    c_sys1(C_NR_close, competing);
+    require(!chmod_calls, "no chmod without the DAC guard");
+    host_path(path, c_config.root, "/sealed:/bound");
+    require(c_add_bind(path) == 0, "bind DAC fixture");
+    require(guest_open("/bound", C_O_RDONLY) == -C_EACCES && !chmod_calls, "do not relax a bind");
+    u64 access[6] = {C_AT_FDCWD, (u64)SEALED_GUEST, 1};
+    require(c_dispatch(C_NR_faccessat, access, 0) == -C_EACCES && !chmod_calls,
+            "mode 000 must not become executable");
+    fail_retry = 1;
+    require(guest_open(SEALED_GUEST, C_O_RDONLY) == -C_EIO, "preserve the failed retry error");
+    require_host_mode("sealed", 0, "failed open must restore mode");
+    chmod_calls = 0;
+    fail_restore = 1;
     require_content(SEALED_GUEST, SEALED_DATA, "guest root must read the content of a mode 000 file");
+    require(!fail_restore && chmod_calls == 3, "retry an interrupted restore");
     host_path(path, c_config.root, SEALED_GUEST);
     require_host_mode(path, 0, "sealed file mode must return to 000 after guest root access");
 
+    struct c_location loc;
+    require(c_lookup(C_AT_FDCWD, LOCKED_FILE_GUEST, 1, &loc) == 0 && loc.fd >= 0,
+            "lookup outside dispatch must traverse the directory");
+    c_put(&loc);
+    require_host_mode("locked", 0, "standalone lookup must restore directory mode");
+    require(guest_open("/locked/nonexistent", C_O_RDONLY) == -C_ENOENT, "missing child remains missing");
+    require_host_mode("locked", 0, "missing child lookup must restore directory mode");
+    long created = guest_open("/locked/new", C_O_WRONLY | C_O_CREAT | C_O_EXCL);
+    require(created >= 0, "create inside a locked directory");
+    c_sys1(C_NR_close, created);
+    require_host_mode("locked", 0, "create must restore parent mode");
+    u64 remove[6] = {C_AT_FDCWD, (u64)"/locked/new"};
+    require(c_dispatch(C_NR_unlinkat, remove, 0) == 0, "unlink inside a locked directory");
+    require_host_mode("locked", 0, "unlink must restore parent mode");
     require_content(LOCKED_FILE_GUEST, LOCKED_DATA,
                     "guest root must read a file inside a mode 000 directory");
     host_path(path, c_config.root, LOCKED_GUEST);

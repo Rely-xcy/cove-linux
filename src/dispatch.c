@@ -311,16 +311,23 @@ static unsigned open_need(long flags)
 
 static unsigned access_need(long mode)
 {
-    switch (mode & 7) {
-    case 1: return C_ELEV_SEARCH;
-    case 2: return C_ELEV_WRITE;
-    case 3: return C_ELEV_SEARCH | C_ELEV_WRITE;
-    case 4: return C_ELEV_READ;
-    case 5: return C_ELEV_READ | C_ELEV_SEARCH;
-    case 6: return C_ELEV_READ | C_ELEV_WRITE;
-    case 7: return C_ELEV_READ | C_ELEV_WRITE | C_ELEV_SEARCH;
-    default: return 0;
+    return (unsigned)(mode & 7) << 6;
+}
+
+static long retry_dac(const struct c_location *loc, unsigned need, long nr,
+                      long a, long b, long c, long d)
+{
+    long r = c_sys4(nr, a, b, c, d);
+    if (r != -C_EACCES || loc->mount || loc->proc_link) return r;
+    struct c_mode_guard guard;
+    int fd = nr != C_NR_truncate && a >= 0 ? loc->parent : loc->fd;
+    if (!c_mode_begin(&guard, fd, loc->guest, need)) return r;
+    r = c_sys4(nr, a, b, c, d);
+    if (c_mode_end(&guard) < 0) {
+        if (nr == C_NR_openat && r >= 0) c_sys1(C_NR_close, r);
+        return -C_EIO;
     }
+    return r;
 }
 
 static long anchored_one(long nr, u64 *a, int index, int follow)
@@ -358,20 +365,22 @@ static long anchored_one(long nr, u64 *a, int index, int follow)
         if ((flags & (C_O_CREAT | C_O_EXCL)) == (C_O_CREAT | C_O_EXCL) && loc.fd >= 0) { r = -C_EEXIST; break; }
         if (loc.fd < 0) {
             if (loc.trailing || !(flags & C_O_CREAT)) { r = -C_ENOENT; break; }
-            r = c_sys4(nr, loc.parent, (long)loc.name, flags | C_O_NOFOLLOW, a[3]);
+            r = retry_dac(&loc, C_ELEV_SEARCH | C_ELEV_WRITE, nr, loc.parent,
+                          (long)loc.name, flags | C_O_NOFOLLOW, a[3]);
         } else if (S_ISLNK(loc.mode)) {
             if ((flags & C_O_DIRECTORY) || !(flags & C_O_PATH)) r = flags & C_O_DIRECTORY ? -C_ENOTDIR : -C_ELOOP;
             else r = c_sys3(C_NR_fcntl, loc.fd, flags & C_O_CLOEXEC ? C_F_DUPFD_CLOEXEC : C_F_DUPFD, 0);
         } else {
-            c_elev(loc.fd, open_need(flags));
-            r = c_sys4(nr, C_AT_FDCWD, (long)host, flags & ~C_O_NOFOLLOW, a[3]);
+            r = retry_dac(&loc, open_need(flags), nr, C_AT_FDCWD, (long)host,
+                          flags & ~C_O_NOFOLLOW, a[3]);
         }
         break;
     }
     case C_NR_mkdirat: case C_NR_mknodat: case C_NR_unlinkat:
         if (loc.mount) r = nr == C_NR_unlinkat ? -C_EBUSY : -C_EEXIST;
         else if (loc.fd < 0 && loc.trailing && nr != C_NR_mkdirat) r = -C_ENOENT;
-        else r = c_sys4(nr, loc.parent, (long)loc.name, a[2], a[3]);
+        else r = retry_dac(&loc, C_ELEV_SEARCH | C_ELEV_WRITE, nr, loc.parent,
+                           (long)loc.name, a[2], a[3]);
         break;
     default:
         if (r < 0) break;
@@ -384,10 +393,8 @@ static long anchored_one(long nr, u64 *a, int index, int follow)
             break;
         case C_NR_faccessat2:
             if (S_ISLNK(loc.mode)) r = c_sys4(nr, loc.parent, (long)loc.name, a[2], a[3]);
-            else {
-                c_elev(loc.fd, access_need((long)a[2]));
-                r = c_sys4(nr, C_AT_FDCWD, (long)host, a[2], a[3] & ~C_AT_SYMLINK_NOFOLLOW);
-            }
+            else r = retry_dac(&loc, access_need(a[2]), nr, C_AT_FDCWD, (long)host,
+                               a[2], a[3] & ~C_AT_SYMLINK_NOFOLLOW);
             break;
         case C_NR_fchmodat2:
             r = S_ISLNK(loc.mode) ? c_sys4(nr, loc.parent, (long)loc.name, a[2], a[3])
@@ -396,14 +403,10 @@ static long anchored_one(long nr, u64 *a, int index, int follow)
             break;
         case C_NR_faccessat: case C_NR_fchmodat:
             if (nr == C_NR_fchmodat) r = c_sys3(nr, C_AT_FDCWD, (long)host, a[2]);
-            else {
-                c_elev(loc.fd, access_need((long)a[2]));
-                r = c_sys3(nr, C_AT_FDCWD, (long)host, a[2]);
-            }
+            else r = retry_dac(&loc, access_need(a[2]), nr, C_AT_FDCWD, (long)host, a[2], 0);
             break;
         case C_NR_truncate:
-            c_elev(loc.fd, C_ELEV_WRITE);
-            r = c_sys2(nr, (long)host, a[1]);
+            r = retry_dac(&loc, C_ELEV_WRITE, nr, (long)host, a[1], 0, 0);
             break;
         case C_NR_statfs: r = c_sys2(C_NR_fstatfs, loc.fd, a[1]); break;
         case C_NR_inotify_add_watch:
@@ -536,7 +539,7 @@ static long protected_close_range(u64 *a)
     }
 }
 
-static long dispatch_syscall(long nr, u64 *a, struct c_ucontext *uc)
+long c_dispatch(long nr, u64 *a, struct c_ucontext *uc)
 {
     switch (nr) {
     case C_NR_setuid: case C_NR_setgid:
@@ -615,15 +618,4 @@ static long dispatch_syscall(long nr, u64 *a, struct c_ucontext *uc)
     case C_NR_execveat: return guest_execat(a);
     default: return -C_ENOSYS;
     }
-}
-
-long c_dispatch(long nr, u64 *a, struct c_ucontext *uc)
-{
-    int elevated = c_elev_mark();
-    long r = dispatch_syscall(nr, a, uc);
-    if (c_elev_restore(elevated) < 0) {
-        if (r >= 0 && (nr == C_NR_openat || nr == C_NR_openat2)) c_sys1(C_NR_close, r);
-        return -C_EIO;
-    }
-    return r;
 }

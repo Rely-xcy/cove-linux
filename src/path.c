@@ -218,13 +218,14 @@ long c_add_bind(const char *spec)
         ++split;
     if (split == C_PATH_MAX)
         return -C_ENAMETOOLONG;
-    if (!split || spec[split] != ':')
-        return -C_EINVAL;
-    result = path_normalize_guest(spec + split + 1, guest);
-    if (result < 0)
-        return result;
+    if (spec[0] != '/') return -C_EINVAL;
     memcpy(host, spec, split);
     host[split] = 0;
+    const char *target = spec[split] && spec[split + 1] ? spec + split + 1 : host;
+    for (const char *p = target; *p; ++p)
+        if (*p == ':') return -C_EINVAL;
+    result = path_normalize_guest(target, guest);
+    if (result < 0) return result;
     if (c_config.root_id) {
         long fd = c_sys4(C_NR_openat, C_AT_FDCWD, (long)host, C_O_PATH | C_O_CLOEXEC, 0);
         if (fd < 0) return fd;
@@ -541,68 +542,58 @@ static long node_of(int fd, struct c_node *node)
     return r;
 }
 
-/* Guest CAP_DAC_OVERRIDE: raise owner bits on a pinned inode for the
-   duration of one syscall and put the original mode back before the guest
-   resumes.  Only inodes this process already owns can be raised -- when the
-   chmod fails (foreign owner, read-only mount, SELinux denial) the caller
-   keeps the original EACCES instead of pretending the access succeeded. */
-struct c_elevation { int fd; unsigned mode; };
-
-static struct c_elevation c_elevated[C_MAX_ELEV];
-static int c_elevated_count;
-
-static long elevate_chmod(int fd, unsigned mode)
+static long change_mode(int fd, unsigned mode)
 {
     char proc[40];
     c_proc_fd(fd, proc);
-    return c_sys4(C_NR_fchmodat, C_AT_FDCWD, (long)proc, (long)mode, 0);
+    long r;
+    do r = c_sys3(C_NR_fchmodat, C_AT_FDCWD, (long)proc, mode); while (r == -C_EINTR);
+    return r;
 }
 
-int c_elev_mark(void)
+/* A dup would share the same flock owner. Open the pinned root anew so
+   concurrent retries cannot save each other's temporary mode. */
+int c_mode_begin(struct c_mode_guard *g, int fd, const char *guest, unsigned need)
 {
-    return c_elevated_count;
-}
-
-long c_elev(int fd, unsigned need)
-{
-    if (!need || fd < 0) return 0;
-    if (!c_config.root_id || !c_config.anchored || c_config.guest_euid || c_config.guest_fsuid)
-        return -C_EACCES;
+    if (!need || !c_config.root_id || !c_config.anchored || c_config.guest_euid ||
+        c_config.guest_fsuid || fd < 0) return 0;
+    for (int i = 0; i < c_config.bind_count; ++i)
+        if (c_prefix(guest, c_config.binds[i].guest)) return 0;
+    long lock = c_sys4(C_NR_openat, c_config.root_fd, (long)".", C_O_DIRECTORY | C_O_CLOEXEC, 0);
+    if (lock < 0) return 0;
     struct stat st;
-    if (c_sys2(C_NR_fstat, fd, (long)&st) < 0) return -C_EACCES;
-    if (!S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode)) return -C_EACCES;
-    for (int i = 0; i < c_elevated_count; ++i) {
-        struct stat held;
-        if (c_sys2(C_NR_fstat, c_elevated[i].fd, (long)&held) < 0) continue;
-        if (held.st_dev != st.st_dev || held.st_ino != st.st_ino) continue;
-        unsigned have = held.st_mode & 07777;
-        if ((have & need) == need) return 0;
-        return elevate_chmod(c_elevated[i].fd, have | need) < 0 ? -C_EACCES : 0;
-    }
-    if (c_elevated_count >= (int)(sizeof(c_elevated) / sizeof(c_elevated[0]))) return -C_EACCES;
-    long held = pin(fd);
-    if (held < 0) return -C_EACCES;
-    if (elevate_chmod((int)held, (st.st_mode & 07777) | need) < 0) {
-        c_sys1(C_NR_close, held);
-        return -C_EACCES;
-    }
-    c_elevated[c_elevated_count].fd = (int)held;
-    c_elevated[c_elevated_count].mode = st.st_mode & 07777;
-    ++c_elevated_count;
+    if (c_sys2(C_NR_flock, lock, C_LOCK_EX_NB) < 0 ||
+        c_sys2(C_NR_fstat, fd, (long)&st) < 0 || st.st_uid != c_config.host_euid ||
+        st.st_dev != c_config.root_node.dev || (st.st_mode & 06000) ||
+        (!S_ISDIR(st.st_mode) && (!S_ISREG(st.st_mode) || st.st_nlink != 1 ||
+          ((need & C_ELEV_SEARCH) && !(st.st_mode & 0111))))) goto refused;
+    g->fd = fd;
+    g->lock = (int)lock;
+    g->node = (struct c_node){st.st_dev, st.st_ino};
+    g->saved = st.st_mode & 07777;
+    g->temporary = g->saved | need;
+    if (g->temporary == g->saved) goto refused;
+    u64 blocked = ~0UL;
+    if (c_sys4(C_NR_rt_sigprocmask, 0, (long)&blocked, (long)&g->signals, 8) < 0) goto refused;
+    if (change_mode(fd, g->temporary) == 0) return 1;
+    if (c_sys4(C_NR_rt_sigprocmask, 2, (long)&g->signals, 0, 8) < 0)
+        c_fail("cannot restore DAC signal mask", -C_EIO);
+refused:
+    c_sys1(C_NR_close, lock);
     return 0;
 }
 
-long c_elev_restore(int mark)
+long c_mode_end(struct c_mode_guard *g)
 {
-    long failure = 0;
-    if (mark < 0 || mark > c_elevated_count) mark = 0;
-    while (c_elevated_count > mark) {
-        struct c_elevation *entry = &c_elevated[--c_elevated_count];
-        if (elevate_chmod(entry->fd, entry->mode) < 0 &&
-            elevate_chmod(entry->fd, entry->mode) < 0 && !failure) failure = -C_EIO;
-        c_sys1(C_NR_close, entry->fd);
-    }
-    return failure;
+    struct stat st;
+    long r = c_sys2(C_NR_fstat, g->fd, (long)&st);
+    if (r < 0 || st.st_dev != g->node.dev || st.st_ino != g->node.ino ||
+        (st.st_mode & 07777) != g->temporary || change_mode(g->fd, g->saved) < 0)
+        r = -C_EIO;
+    c_sys1(C_NR_close, g->lock);
+    if (c_sys4(C_NR_rt_sigprocmask, 2, (long)&g->signals, 0, 8) < 0)
+        c_fail("cannot restore DAC signal mask", -C_EIO);
+    return r;
 }
 
 long c_pin_anchor(int fd, int cloexec)
@@ -869,24 +860,29 @@ static long walk(char *pending, int follow, struct c_location *loc)
         int m = mount_at(loc->guest);
         long child = m >= 0 ? c_pin_anchor(m, 1) : c_sys4(C_NR_openat, stack[depth], (long)loc->name,
                                                C_O_PATH | C_O_NOFOLLOW | C_O_CLOEXEC, 0);
-        if (child == -C_EACCES && m < 0 && c_elev(stack[depth], C_ELEV_SEARCH) == 0)
-            child = c_sys4(C_NR_openat, stack[depth], (long)loc->name,
-                           C_O_PATH | C_O_NOFOLLOW | C_O_CLOEXEC, 0);
-        if (child < 0) {
-            if (child != -C_ENOENT || !last) { r = child; break; }
-            loc->parent = stack[depth--]; loc->trailing = slash; r = 0; break;
-        }
+        struct c_mode_guard guard;
+        int search = child == -C_EACCES && m < 0 &&
+                     c_mode_begin(&guard, stack[depth], loc->guest, C_ELEV_SEARCH);
+        if (search) child = c_sys4(C_NR_openat, stack[depth], (long)loc->name,
+                                   C_O_PATH | C_O_NOFOLLOW | C_O_CLOEXEC, 0);
         struct stat st, named;
-        r = c_sys2(C_NR_fstat, child, (long)&st);
+        r = child < 0 ? child : c_sys2(C_NR_fstat, child, (long)&st);
         int following = !last || follow > 0 || (slash && follow != -1);
-        int proc_entry = m < 0 && self_fd_entry(stack[depth], loc->name);
+        int proc_entry = r >= 0 && m < 0 && self_fd_entry(stack[depth], loc->name);
         if (r >= 0 && m < 0) {
             r = c_sys4(C_NR_newfstatat, stack[depth], (long)loc->name, (long)&named, C_AT_SYMLINK_NOFOLLOW);
             if (r >= 0 && (named.st_dev != st.st_dev || named.st_ino != st.st_ino ||
                             (named.st_mode & S_IFMT) != (st.st_mode & S_IFMT)) &&
                 !(proc_entry && (following || follow == C_LOOK_READLINK))) r = -C_EACCES;
         }
-        if (r < 0) { c_sys1(C_NR_close, child); break; }
+        if (search && c_mode_end(&guard) < 0) r = -C_EIO;
+        if (r < 0) {
+            if (child >= 0) c_sys1(C_NR_close, child);
+            if (r == -C_ENOENT && child == -C_ENOENT && last) {
+                loc->parent = stack[depth--]; loc->trailing = slash; r = 0;
+            }
+            break;
+        }
         if (proc_entry) {
             if (following) st.st_mode = S_IFLNK;
             else if (follow == C_LOOK_READLINK) {

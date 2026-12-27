@@ -1,16 +1,13 @@
 #!/bin/sh
 # PRoot-compatible front end: accept the argv an app already builds for PRoot
-# and print the equivalent Cove argv, one element per line. This is what makes
-# a mode switch cheap: the app keeps its PRoot argument builder and only swaps
-# the executable it launches.
+# and print the equivalent Cove argv for inspection. Launch the native binary
+# directly rather than splitting this diagnostic output into arguments.
 #
 #   sh tools/cove-proot-args.sh -r /rootfs -0 -b /dev/null -w /work -- /bin/sh -c 'echo hi'
 #   COVE_BIN=./libcove.so sh tools/cove-proot-args.sh -r /rootfs -- /bin/sh
 #   sh tools/cove-proot-args.sh --self-test
 #
-# Accepted PRoot flags: -r/--rootfs, -b/--bind, -w/--cwd, -0, plus the no-op
-# --link2symlink, --kill-on-exit, -v, -q. Anything else is rejected rather than
-# silently dropped.
+# Unsupported flags are errors, not silent changes in semantics.
 set -eu
 
 die() { printf 'cove-proot-args: %s\n' "$*" >&2; exit 2; }
@@ -42,12 +39,9 @@ ${1#--bind=}"; shift ;;
                 cwd=${1#--cwd=}; shift ;;
             -0)
                 root_id=1; shift ;;
-            --link2symlink|--kill-on-exit|-v|-q)
-                shift ;;
-            --)
-                shift; have_command=1; break ;;
-            *)
-                die "unsupported PRoot flag: $1" ;;
+            --) shift; have_command=1; break ;;
+            -*) die "unsupported PRoot flag: $1" ;;
+            *) have_command=1; break ;;
         esac
     done
     [ -n "$root" ] || die "-r/--rootfs is required"
@@ -125,7 +119,10 @@ self_test() {
     expect "host-only bind" "$(printf '%s\n' cove-linux --root /rootfs --bind /dev/null:/dev/null --cwd / -- /bin/sh)" -r /rootfs -b /dev/null -- /bin/sh || failures=$((failures + 1))
     expect "explicit bind" "$(printf '%s\n' cove-linux --root /rootfs --bind /dev:/dev --cwd / -- /bin/sh)" -r /rootfs -b /dev:/dev -- /bin/sh || failures=$((failures + 1))
     expect "two binds" "$(printf '%s\n' cove-linux --root /rootfs --bind /dev:/dev --bind /proc:/proc --cwd / -- /bin/sh)" -r /rootfs -b /dev:/dev -b /proc:/proc -- /bin/sh || failures=$((failures + 1))
-    expect "no-op flags tolerated" "$(printf '%s\n' cove-linux --root /rootfs --cwd / -- /bin/sh)" -r /rootfs --link2symlink --kill-on-exit -v -q -- /bin/sh || failures=$((failures + 1))
+    expect "implicit command" "$(printf '%s\n' cove-linux --root /rootfs --cwd / -- /bin/sh -c true)" -r /rootfs /bin/sh -c true || failures=$((failures + 1))
+    for flag in --link2symlink --kill-on-exit -v -q; do
+        expect_rejects "$flag" -r /rootfs "$flag" -- /bin/sh || failures=$((failures + 1))
+    done
     expect "args with spaces" "$(printf '%s\n' cove-linux --root /rootfs --cwd / -- /bin/sh -c 'echo two words')" -r /rootfs -- /bin/sh -c 'echo two words' || failures=$((failures + 1))
     expect "long flags" "$(printf '%s\n' cove-linux --root-id --root /rootfs --bind /dev:/dev --cwd /work -- /bin/sh)" --rootfs=/rootfs -0 --bind=/dev:/dev --cwd=/work -- /bin/sh || failures=$((failures + 1))
     expect_rejects "unknown flag" -r /rootfs -X -- /bin/sh || failures=$((failures + 1))

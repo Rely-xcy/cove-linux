@@ -12,7 +12,7 @@ import tempfile
 
 
 PROJECT = Path(__file__).resolve().parent
-SOURCES = ("start.S", "runtime.c", "path.c", "elf.c", "main.c", "trap.c", "dispatch.c")
+SOURCES = ("start.S", "runtime.c", "path.c", "elf.c", "main.c", "trap.c", "dispatch.c", "supervise.c")
 CFLAGS = (
     "-std=c11", "-g", "-Wall", "-Wextra", "-Werror", "-ffreestanding",
     "-fno-builtin", "-fno-stack-protector", "-fno-unwind-tables",
@@ -131,8 +131,31 @@ def alpine_kit(cc, binary, env):
     files = kit_files(work.parent, binary)
     files.extend((
         ("/alpine-dns.sh", (phone / "alpine_dns.sh").read_bytes(), 0o644),
+        ("/dev-smoke.sh", (phone / "dev_smoke.sh").read_bytes(), 0o644),
     ))
     return write_kit(work, "alpine-apk", ("",), files)
+
+
+def android_kit(work, binary, env):
+    stage = work / "android"
+    package = PROJECT / "tools" / "package_for_app.sh"
+    run(["sh", package, stage], dict(env, COVE_BIN=str(binary)))
+    lib = stage / "lib/arm64-v8a/libcove.so"
+    if not os.access(lib, os.X_OK) or lib.read_bytes() != binary.read_bytes():
+        raise ValueError("Android executable does not match this build")
+    run([lib, "--help"], env)
+    return write_kit(work, "android", ("", "/lib", "/lib/arm64-v8a", "/java", "/java/cove"), (
+        ("/lib/arm64-v8a/libcove.so", lib.read_bytes(), 0o755),
+        ("/java/cove/CoveLauncher.java", (PROJECT / "android/cove/CoveLauncher.java").read_bytes(), 0o644),
+        ("/HANDOVER.md", (PROJECT / "HANDOVER.md").read_bytes(), 0o644),
+    ))
+
+
+def test_launcher(out, env):
+    with tempfile.TemporaryDirectory(prefix="launcher test ", dir=out) as temp:
+        run(["javac", "--release", "8", "-d", temp, "android/cove/CoveLauncher.java"], env)
+        run(["javac", "-cp", temp, "-d", temp, "tests/LauncherTest.java"], env)
+        run(["java", "-cp", temp, "LauncherTest", temp], dict(env, COVE_PARENT_ONLY="test"), timeout=30)
 
 
 def main(argv=None):
@@ -141,6 +164,7 @@ def main(argv=None):
     parser.add_argument("--debug", action="store_true", help="Use -Og for the launcher; smoke kit binaries are always stripped")
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--test", action="store_true", help="Run tests/run.py after a successful build")
+    target.add_argument("--android-kit", action="store_true", help="Package the ARM64 executable and Java launcher sources")
     target.add_argument("--smoke-kit", action="store_true", help="Build the standalone native ARM64 smoke archive")
     target.add_argument("--shell-kit", action="store_true", help="Build the dynamic shell and benchmark kit; fetch pinned Alpine inputs if absent")
     target.add_argument("--alpine-kit", action="store_true", help="Build a separate Alpine 3.24.4 ARM64 apk install smoke kit")
@@ -169,10 +193,12 @@ def main(argv=None):
                 run([args.cc, *flags, "-c", str(source), "-o", str(target)], env)
                 objects.append(str(target))
             binary = work / "cove-linux"
-            strip = ["-s"] if args.smoke_kit or args.shell_kit or args.alpine_kit else []
+            strip = ["-s"] if args.smoke_kit or args.shell_kit or args.alpine_kit or args.android_kit else []
             run([args.cc, *objects, *LDFLAGS, "-Wl,-Ttext-segment=0x6000000000", *strip, "-o", str(binary)], env)
             artifact = binary
-            if args.smoke_kit:
+            if args.android_kit:
+                artifact = android_kit(work, binary, env)
+            elif args.smoke_kit:
                 artifact = smoke_kit(args.cc, binary, env)
             elif args.shell_kit:
                 artifact = shell_kit(args.cc, binary, env)
@@ -181,6 +207,9 @@ def main(argv=None):
             artifact.replace(out / artifact.name)
         print("Built " + str(out / artifact.name), flush=True)
         if args.test:
+            test_launcher(out, env)
+            run([sys.executable, "-I", "-B", "-S", "tests/test_dev_smoke.py", "-v"], env, timeout=60)
+            run([sys.executable, "-B", "tests/test_native_args.py", str(out / "cove-linux")], env)
             run([sys.executable, "-B", str(PROJECT / "tests" / "run.py"), "--cc", args.cc], env, timeout=600)
             run([sys.executable, "-I", "-B", "-S", str(PROJECT / "tests" / "phone" / "test_bench_cli.py")], env, timeout=60)
             run([sys.executable, "-I", "-B", "-S", str(PROJECT / "tests" / "phone" / "test_apk_smoke_cli.py")], env, timeout=60)

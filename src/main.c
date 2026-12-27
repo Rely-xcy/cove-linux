@@ -414,7 +414,9 @@ static int c_parse_fd(const char *text)
 static void c_usage(void)
 {
     c_print("Usage: cove-linux --check\n"
-            "       cove-linux --root ROOTFS [-0|--root-id] [--bind HOST:GUEST] [--cwd DIR] -- COMMAND [ARGS...]\n"
+            "       cove-linux -r ROOTFS [-0] [-b HOST[:GUEST]]... [-w DIR] [--] COMMAND [ARGS...]\n"
+            "       -r: --root or --rootfs; -b: --bind; -w: --cwd\n"
+            "       --supervise: manage a non-interactive command and its process group\n"
             "Runs same-architecture AArch64 Linux programs without ptrace.\n"
             "-0, --root-id emulate Linux root credentials without changing Android credentials.\n"
             "This compatibility engine is not a security sandbox.\n");
@@ -452,12 +454,41 @@ void c_start(u64 *stack)
     const char *binds[C_MAX_BINDS];
     int root_fd = -1, cwd_fd = -1, program_fd = -1, loader_fd = -1, bind_fds[C_MAX_BINDS];
     u32 root_id_state[8];
-    int root_id_state_count = 0;
+    int root_id_state_count = 0, supervise = 0;
     int bind_count = 0;
     usize first = argc;
     for (usize i = 1; i < argc; ++i) {
         const char *a = argv[i];
         if (!c_strcmp(a, "--")) { first = i + 1; break; }
+        if (a[0] != '-') { first = i; break; }
+        const char *value = 0;
+        if (!c_strcmp(a, "-r") || !c_strcmp(a, "--root") || !c_strcmp(a, "--rootfs") ||
+            !c_strcmp(a, "-w") || !c_strcmp(a, "--cwd") ||
+            !c_strcmp(a, "-b") || !c_strcmp(a, "--bind")) {
+            if (++i == argc) c_fail("option requires a value", -C_EINVAL);
+            value = argv[i];
+        } else if (a[0] == '-' && a[1] == '-') {
+            usize k = 2;
+            while (a[k] && a[k] != '=') ++k;
+            if (a[k] == '=' && ((k == 8 && !memcmp(a, "--rootfs", k)) ||
+                (k == 6 && (!memcmp(a, "--root", k) || !memcmp(a, "--bind", k))) ||
+                (k == 5 && !memcmp(a, "--cwd", k)))) value = a + k + 1;
+        }
+        if (value) {
+            char opt = a[1] == '-' ? a[2] : a[1];
+            if (opt == 'r') {
+                if (!*value) c_fail("invalid rootfs", -C_EINVAL);
+                root = value;
+            } else if (opt == 'b') {
+                if (bind_count == C_MAX_BINDS) c_fail("too many binds", -C_E2BIG);
+                bind_fds[bind_count] = -1; binds[bind_count++] = value;
+            } else {
+                if (*value != '/') c_fail("invalid working directory", -C_EINVAL);
+                cwd = value;
+            }
+            continue;
+        }
+        if (!c_strcmp(a, "--supervise")) { supervise = 1; continue; }
         if (!c_strcmp(a, "--resume")) { c_config.inherited_filter = 1; continue; }
         if (!c_strcmp(a, "--root-id") || !c_strcmp(a, "-0")) { c_config.root_id = 1; continue; }
         if (!c_strcmp(a, "--root-chroot-path")) {
@@ -482,13 +513,8 @@ void c_start(u64 *stack)
         } else if (!c_strcmp(a, "--bind-fd")) {
             if (i + 2 >= argc || bind_count == C_MAX_BINDS) c_fail("invalid resume bind", -C_EINVAL);
             bind_fds[bind_count] = c_parse_fd(argv[++i]); binds[bind_count++] = argv[++i];
-        } else if (!c_strcmp(a, "--root") || !c_strcmp(a, "-r")) root = argv[++i];
-        else if (!c_strcmp(a, "--cwd")) cwd = argv[++i];
-        else if (!c_strcmp(a, "--exec")) execpath = argv[++i];
-        else if (!c_strcmp(a, "--bind")) {
-            if (bind_count == C_MAX_BINDS) c_fail("too many binds", -C_E2BIG);
-            bind_fds[bind_count] = -1; binds[bind_count++] = argv[++i];
-        } else { c_usage(); c_fail("unknown option", -C_EINVAL); }
+        } else if (!c_strcmp(a, "--exec")) execpath = argv[++i];
+        else { c_usage(); c_fail("unknown option", -C_EINVAL); }
     }
     if ((!root && root_fd < 0) || first >= argc) { c_usage(); c_fail("rootfs and command are required", -C_EINVAL); }
     int resume = c_config.inherited_filter, virtual = c_config.root_id;
@@ -497,6 +523,10 @@ void c_start(u64 *stack)
         (root && root_fd >= 0) || (program_fd >= 0) != resume || (resume && !execpath) ||
         (loader_fd >= 0 && !resume) || ((root_id_state_count || c_config.group_count || chroot_path) && !(resume && virtual)))
         c_fail("invalid launcher resume state", -C_EINVAL);
+    if (supervise) {
+        if (resume) c_fail("cannot supervise an exec resume", -C_EINVAL);
+        c_supervise();
+    }
     u32 ids[3];
     long r = c_sys3(C_NR_getresuid, (long)&ids[0], (long)&ids[1], (long)&ids[2]);
     if (r < 0) c_fail("cannot read host uid state", r);
